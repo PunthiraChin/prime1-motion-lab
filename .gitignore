@@ -1,0 +1,6 @@
+.venv/
+__pycache__/
+assets/xml/
+assets/meshes/
+assets/models/
+output/
