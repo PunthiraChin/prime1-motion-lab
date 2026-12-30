@@ -55,9 +55,9 @@
     </section>
     <section id="retarget" aria-labelledby="fit-heading">
       <h2 id="fit-heading">Retarget to Prime 1</h2>
-      <p>Fit the tracked arm to Prime 1’s 4-DoF arm joints while keeping the remaining joints in a balanced standing pose.</p>
+      <p>Fit one or both tracked arms to Prime 1’s 4-DoF arm joints while keeping the remaining joints in a balanced standing pose.</p>
       <div class="controls">
-        <label>Fit <select id="side"><option value="right">Right arm</option><option value="left">Left arm</option><option id="full-body-option" value="full" hidden disabled>Full body</option></select></label>
+        <label>Fit <select id="side"><option value="right">Right arm</option><option value="left">Left arm</option><option value="both">Both arms</option><option id="full-body-option" value="full" hidden disabled>Full body</option></select></label>
         <label id="arm-smoothing">Smoothing <input id="smooth" type="range" min="0" max="8" value="2" step="0.5"> <output id="smooth-value">2</output></label>
         <button id="fit" disabled>Retarget</button>
       </div>

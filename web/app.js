@@ -117,7 +117,10 @@ function drawPose(frame) {
   }
   ctx.restore();
   const selected = ui.side.value + "_";
-  const current = Object.entries(points).filter(([name]) => ui.side.value === "full" || (name.startsWith(selected) && /shoulder|forearm|hand/.test(name)));
+  const current = Object.entries(points).filter(([name]) =>
+    ui.side.value === "full" ||
+    ((ui.side.value === "both" ? /^(left|right)_/.test(name) : name.startsWith(selected)) && /shoulder|forearm|hand/.test(name))
+  );
   replaceRows(ui.points, current.sort(([a], [b]) => a.localeCompare(b)).map(([name, point]) =>
     [name, ...point.map((value) => value.toFixed(3))]
   ));
@@ -257,7 +260,8 @@ function showMotion(result, data) {
   const pose3d = result.pose3d || original?.result.pose3d;
   ui["save-pose3d"].hidden = !pose3d;
   if (pose3d) ui["save-pose3d"].href = pose3d;
-  const detail = motion.method || (motion.side + " arm retarget · smoothing " + motion.smoothing +
+  const armLabel = motion.side === "both" ? "both arms" : motion.side + " arm";
+  const detail = motion.method || (armLabel + " retarget · smoothing " + motion.smoothing +
     " · longest keypoint gap " + Math.max(...Object.values(motion.longest_interpolated_gap_s)).toFixed(2) + " s");
   ui.summary.textContent = motion.time_s.length + " frames at " + motion.fps + " Hz · 22 joints · " + detail;
   ui.fields.textContent = Object.entries(motion.fields).map(([key, shape]) =>
@@ -280,7 +284,8 @@ ui.fit.onclick = () => run(ui.side.value === "full"
   const data = await read(result.motion);
   original = {result, data};
   ui.joint.replaceChildren(...data.joint_names.map((joint, i) => new Option(joint, i)));
-  ui.joint.value = data.joint_names.indexOf(data.method ? "right_shoulder_yaw_joint" : data.active_joints[2]);
+  const defaultJoint = data.method || data.side === "both" ? "right_shoulder_yaw_joint" : data.active_joints[2];
+  ui.joint.value = data.joint_names.indexOf(defaultJoint);
   ui.link.replaceChildren(...data.body_names.map((name, i) => new Option(name, i)));
   const last = data.time_s.at(-1);
   ui["edit-start"].max = last;

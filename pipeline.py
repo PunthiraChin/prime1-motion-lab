@@ -78,9 +78,9 @@ def extract(video: Path, output: Path, normalized: Path, tracker: str = "mediapi
 
 
 def retarget(pose_path: Path, output: Path, side: str = "right", smoothing: float = 2.0) -> dict:
-    """Fit a single arm from image-plane directions onto Prime 1 (22 joints) and export qyro_rl_mjlab NPZ."""
-    if side not in ("left", "right") or not 0 <= smoothing <= 8:
-        raise ValueError("Choose left/right and a smoothing value between 0 and 8.")
+    """Fit one or both arms from image-plane directions onto Prime 1 (22 joints) and export qyro_rl_mjlab NPZ."""
+    if side not in ("left", "right", "both") or not 0 <= smoothing <= 8:
+        raise ValueError("Choose left, right, or both, and a smoothing value between 0 and 8.")
     pose = load_pose(pose_path)
     output.mkdir(parents=True, exist_ok=True)
     config = json.loads(CONFIG_JSON.read_text(encoding="utf-8"))
@@ -108,72 +108,82 @@ def retarget(pose_path: Path, output: Path, side: str = "right", smoothing: floa
     root = data.qpos[:7].copy()
     mj.mj_forward(model, data)
 
-    shoulder = model.body(side + "_shoulder_roll_link").id
-    elbow = model.body(side + "_elbow_link").id
-    hand = model.body(side + "_wrist_yaw_link").id
-    tip_local = np.array([0.055, 0.0, 0.0])
-
-    def arm_points():
-        tip = data.xpos[hand] + data.xmat[hand].reshape(3, 3) @ tip_local
-        return np.array([data.xpos[shoulder], data.xpos[elbow], tip])
-
-    lengths = np.linalg.norm(np.diff(arm_points(), axis=0), axis=1)
     rows = pose["frames"]
     source_times = np.array([row["time_s"] for row in rows], dtype=float)
     duration = float(source_times[-1] - source_times[0])
     time = np.arange(int(np.floor(duration * FPS + 1e-8)) + 1) / FPS
-    keys = [side + "_" + name + "_joint" for name in ("shoulder_1", "forearm", "hand")]
-    xy_conf = np.array(
-        [[row.get("image_xy_conf", {}).get(k, [0, 0, 0]) for k in keys] for row in rows],
-        dtype=float,
-    )
-    if xy_conf.shape != (len(rows), 3, 3) or not np.isfinite(xy_conf).all():
-        raise ValueError("Expected finite [x, y, confidence] triples for shoulder, elbow and wrist.")
-    pixels = np.empty((len(time), 3, 2))
+    q = np.tile(rest, (len(time), 1))
     seen = {}
     gaps = {}
-    for index, key in enumerate(keys):
-        good = xy_conf[:, index, 2] >= 0.45
-        valid_times = source_times[good]
-        if len(valid_times) < 3 or valid_times[-1] - valid_times[0] < duration / 2:
-            raise ValueError(f"{key} is missing or below confidence for too much of the clip.")
-        seen[key] = int(good.sum())
-        gaps[key] = float(np.diff(np.r_[source_times[0], valid_times, source_times[-1]]).max())
-        curve = PchipInterpolator(valid_times, xy_conf[good, index, :2], axis=0)
-        samples = curve(np.clip(time + source_times[0], valid_times[0], valid_times[-1]))
-        samples *= [pose["width"], pose["height"]]
-        pixels[:, index] = gaussian_filter1d(samples, smoothing, axis=0) if smoothing else samples
+    active_all = []
+    tip_local = np.array([0.055, 0.0, 0.0])
+    sides = ("left", "right") if side == "both" else (side,)
 
-    delta = np.diff(pixels, axis=1)
-    scale = np.percentile(np.linalg.norm(delta, axis=2), 98, axis=0)
-    if np.any(scale <= 1):
-        raise ValueError("Arm segments are too small in the image. Film closer with the arm visible.")
-    yz = delta / scale[None, :, None] * [1, -1]
-    yz /= np.maximum(np.linalg.norm(yz, axis=-1, keepdims=True) / 0.985, 1)
-    forward = np.sqrt(1 - np.square(yz).sum(axis=-1))
-    target = np.concatenate((forward[:, :, None], yz), axis=2) * lengths[None, :, None]
-    active = np.array([
-        joints.index(side + "_" + n)
-        for n in ("shoulder_pitch_joint", "shoulder_roll_joint", "shoulder_yaw_joint", "elbow_joint")
-    ])
-    low, high = limits[active].T
-    low, high = low + 0.04, high - 0.04
-    q = np.tile(rest, (len(time), 1))
-    last = np.clip(rest[active], low, high)
-    for i, goal in enumerate(target):
-        def residual(angles):
-            data.qpos[addresses[active]] = angles
-            mj.mj_kinematics(model, data)
-            error = np.diff(arm_points(), axis=0) - goal
-            return np.r_[
-                (error * [0.28, 1.0, 1.0]).ravel(),
-                1.4 * error.sum(axis=0) * [0.32, 1.0, 1.0],
-                0.008 * (angles - rest[active]),
-                0.025 * (angles - last),
-            ]
+    for arm_side in sides:
+        data.qpos[:7] = root
+        data.qpos[addresses] = rest
+        mj.mj_forward(model, data)
 
-        last = least_squares(residual, last, bounds=(low, high), max_nfev=65).x
-        q[i, active] = last
+        shoulder = model.body(arm_side + "_shoulder_roll_link").id
+        elbow = model.body(arm_side + "_elbow_link").id
+        hand = model.body(arm_side + "_wrist_yaw_link").id
+
+        def arm_points():
+            tip = data.xpos[hand] + data.xmat[hand].reshape(3, 3) @ tip_local
+            return np.array([data.xpos[shoulder], data.xpos[elbow], tip])
+
+        lengths = np.linalg.norm(np.diff(arm_points(), axis=0), axis=1)
+        keys = [arm_side + "_" + name + "_joint" for name in ("shoulder_1", "forearm", "hand")]
+        xy_conf = np.array(
+            [[row.get("image_xy_conf", {}).get(k, [0, 0, 0]) for k in keys] for row in rows],
+            dtype=float,
+        )
+        if xy_conf.shape != (len(rows), 3, 3) or not np.isfinite(xy_conf).all():
+            raise ValueError("Expected finite [x, y, confidence] triples for shoulder, elbow and wrist.")
+        pixels = np.empty((len(time), 3, 2))
+        for index, key in enumerate(keys):
+            good = xy_conf[:, index, 2] >= 0.45
+            valid_times = source_times[good]
+            if len(valid_times) < 3 or valid_times[-1] - valid_times[0] < duration / 2:
+                raise ValueError(f"{key} is missing or below confidence for too much of the clip.")
+            seen[key] = int(good.sum())
+            gaps[key] = float(np.diff(np.r_[source_times[0], valid_times, source_times[-1]]).max())
+            curve = PchipInterpolator(valid_times, xy_conf[good, index, :2], axis=0)
+            samples = curve(np.clip(time + source_times[0], valid_times[0], valid_times[-1]))
+            samples *= [pose["width"], pose["height"]]
+            pixels[:, index] = gaussian_filter1d(samples, smoothing, axis=0) if smoothing else samples
+
+        delta = np.diff(pixels, axis=1)
+        scale = np.percentile(np.linalg.norm(delta, axis=2), 98, axis=0)
+        if np.any(scale <= 1):
+            raise ValueError(f"{arm_side.capitalize()} arm segments are too small in the image. Film closer with the arm visible.")
+        yz = delta / scale[None, :, None] * [1, -1]
+        yz /= np.maximum(np.linalg.norm(yz, axis=-1, keepdims=True) / 0.985, 1)
+        forward = np.sqrt(1 - np.square(yz).sum(axis=-1))
+        target = np.concatenate((forward[:, :, None], yz), axis=2) * lengths[None, :, None]
+        active = np.array([
+            joints.index(arm_side + "_" + n)
+            for n in ("shoulder_pitch_joint", "shoulder_roll_joint", "shoulder_yaw_joint", "elbow_joint")
+        ])
+        active_all.extend(int(idx) for idx in active)
+        low, high = limits[active].T
+        low, high = low + 0.04, high - 0.04
+        last = np.clip(rest[active], low, high)
+        for i, goal in enumerate(target):
+            def residual(angles):
+                data.qpos[addresses[active]] = angles
+                mj.mj_kinematics(model, data)
+                error = np.diff(arm_points(), axis=0) - goal
+                return np.r_[
+                    (error * [0.28, 1.0, 1.0]).ravel(),
+                    1.4 * error.sum(axis=0) * [0.32, 1.0, 1.0],
+                    0.008 * (angles - rest[active]),
+                    0.025 * (angles - last),
+                ]
+
+            last = least_squares(residual, last, bounds=(low, high), max_nfev=65).x
+            q[i, active] = last
+
     if smoothing:
         q = gaussian_filter1d(q, smoothing, axis=0, mode="nearest")
     report = dict(
@@ -182,7 +192,7 @@ def retarget(pose_path: Path, output: Path, side: str = "right", smoothing: floa
         source_time_offset_s=float(source_times[0]),
         joint_names=joints,
         limits_rad=limits.tolist(),
-        active_joints=[joints[i] for i in active],
+        active_joints=[joints[i] for i in active_all],
         confidence_frames=seen,
         longest_interpolated_gap_s=gaps,
         side=side,
@@ -203,7 +213,8 @@ def save_motion(output: Path, model, data, root, time, q, report: dict) -> dict:
     # All 26 non-world bodies (indices 1..26: pelvis .. head_link), matching qyro_rl_mjlab csv_to_npz.py
     ids = np.arange(1, model.nbody, dtype=int)
     bodies = [model.body(int(i)).name for i in ids]
-    hand = model.body(report.get("side", "right") + "_wrist_yaw_link").id
+    hand_side = "right" if report.get("side") in ("right", "both", None) else "left"
+    hand = model.body(hand_side + "_wrist_yaw_link").id
 
     moving_root = root.ndim == 2
     if moving_root:
@@ -363,7 +374,7 @@ if __name__ == "__main__":
     fit = commands.add_parser("retarget")
     fit.add_argument("pose", type=Path)
     fit.add_argument("output", type=Path)
-    fit.add_argument("--side", choices=("left", "right"), default="right")
+    fit.add_argument("--side", choices=("left", "right", "both"), default="right")
     fit.add_argument("--smoothing", type=float, default=2.0)
     render = commands.add_parser("preview")
     render.add_argument("motion", type=Path)
